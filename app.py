@@ -1,4 +1,4 @@
-import base64, json, os
+import json, os
 import numpy as np
 import pandas as pd
 import requests
@@ -15,13 +15,13 @@ class AnalyzeReq(BaseModel):
     manual_ticker: str = ""
 
 def extract_chart_info(image_b64: str, mime: str, api_key: str) -> dict:
-    prompt = """주식 차트 이미지를 보고 반드시 아래 JSON 형식으로만 답하세요.
+    prompt = """주식 차트 이미지를 보고 반드시 아래 JSON 객체 형식으로만 답하세요.
 {"ticker": "야후파이낸스 티커", "name": "종목명", "summary": "캔들 추세, 지지/저항 가격대, 보조지표 핵심 3줄 요약"}
 규칙:
 - 한국 코스피 종목은 6자리코드.KS (예: 삼성전자 -> 005930.KS)
 - 한국 코스닥 종목은 6자리코드.KQ (예: 에코프로비엠 -> 247540.KQ)
 - 미국 주식/ETF는 영문 티커 그대로 (예: TQQQ, NVDA)"""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
+    url = f"[https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=](https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=){api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime, "data": image_b64}}]}],
         "generationConfig": {"responseMimeType": "application/json"}
@@ -29,28 +29,41 @@ def extract_chart_info(image_b64: str, mime: str, api_key: str) -> dict:
     res = requests.post(url, json=payload, timeout=30)
     if not res.ok:
         raise HTTPException(status_code=400, detail=f"Gemini API 오류: {res.text}")
-    raw = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(raw)
+    try:
+        raw = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+        data = json.loads(raw)
+        return data[0] if isinstance(data, list) else data
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"AI 응답 파싱 실패: {e}")
 
 def run_backtest(ticker: str) -> dict:
-    df = yf.download(ticker, period="10y", progress=False, auto_adjust=True)
-    if df.empty and ticker.endswith(".KS"):
-        ticker = ticker[:-3] + ".KQ"
+    if ticker.isdigit() and len(ticker) == 6:
+        ticker += ".KS"
+    try:
         df = yf.download(ticker, period="10y", progress=False, auto_adjust=True)
-    elif df.empty and ticker.endswith(".KQ"):
-        ticker = ticker[:-3] + ".KS"
-        df = yf.download(ticker, period="10y", progress=False, auto_adjust=True)
+        if df.empty and ticker.endswith(".KS"):
+            ticker = ticker[:-3] + ".KQ"
+            df = yf.download(ticker, period="10y", progress=False, auto_adjust=True)
+        elif df.empty and ticker.endswith(".KQ"):
+            ticker = ticker[:-3] + ".KS"
+            df = yf.download(ticker, period="10y", progress=False, auto_adjust=True)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"주가 조회 오류({ticker}): {e}")
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
-    if df.empty or len(df) < 200:
-        raise HTTPException(status_code=400, detail=f"티커({ticker})의 과거 주가 데이터를 찾을 수 없습니다. 티커를 직접 입력해 주세요.")
+    df = df.dropna(subset=["Close"])
+    if df.empty or len(df) < 100:
+        raise HTTPException(status_code=400, detail=f"티커({ticker})의 과거 주가 데이터가 부족합니다. 티커를 직접 입력해 주세요.")
 
-    c, v = df["Close"], df["Volume"]
+    c = df["Close"].astype(float)
+    v = df["Volume"].fillna(0).astype(float)
     ma20, ma60 = c.rolling(20).mean(), c.rolling(60).mean()
     ema12, ema26 = c.ewm(span=12).mean(), c.ewm(span=26).mean()
     macd = ema12 - ema26
-    macd_hist = (macd - macd.ewm(span=9).mean()) / c
+    macd_hist = (macd - macd.ewm(span=9).mean()) / (c + 1e-9)
 
     delta = c.diff()
     gain = delta.clip(lower=0).rolling(14).mean()
@@ -64,15 +77,17 @@ def run_backtest(ticker: str) -> dict:
 
     feat = pd.DataFrame({
         "ma20": c / ma20 - 1, "ma60": c / ma60 - 1, "macd": macd_hist,
-        "rsi": rsi, "bb": bb_pct, "vol": np.log1p(vol_ratio), "ret5": ret_5d
-    }).dropna()
+        "rsi": rsi, "bb": bb_pct, "vol": np.log1p(vol_ratio.clip(lower=0)), "ret5": ret_5d
+    }).replace([np.inf, -np.inf], np.nan).dropna()
 
     win = 15
     valid_idx = feat.index[win:]
-    z_feat = (feat.loc[valid_idx] - feat.loc[valid_idx].mean()) / (feat.loc[valid_idx].std() + 1e-9)
+    if len(valid_idx) <= 25:
+        raise HTTPException(status_code=400, detail=f"티커({ticker})의 유효 거래일 수가 부족합니다.")
 
+    z_feat = (feat.loc[valid_idx] - feat.loc[valid_idx].mean()) / (feat.loc[valid_idx].std() + 1e-9)
     close_arr = c.loc[feat.index].values
-    shapes = np.array([(close_arr[i - win + 1 : i + 1] / close_arr[i - win + 1] - 1) for i in range(win, len(close_arr))])
+    shapes = np.array([(close_arr[i - win + 1 : i + 1] / (close_arr[i - win + 1] + 1e-9) - 1) for i in range(win, len(close_arr))])
     shapes = (shapes - shapes.mean(axis=1, keepdims=True)) / (shapes.std(axis=1, keepdims=True) + 1e-9)
 
     total_dist = np.linalg.norm(z_feat.values - z_feat.values[-1], axis=1) + (np.linalg.norm(shapes - shapes[-1], axis=1) / np.sqrt(win)) * 2.0
@@ -85,11 +100,13 @@ def run_backtest(ticker: str) -> dict:
             picked.append(idx)
         if len(picked) == 50:
             break
+    if not picked:
+        raise HTTPException(status_code=400, detail="비교 가능한 과거 구간을 찾지 못했습니다.")
 
     cur = feat.iloc[-1]
     stats = []
     for h in horizons:
-        r = fut_rets[h][picked]
+        r = np.nan_to_num(fut_rets[h][picked], nan=0.0)
         stats.append({
             "days": h,
             "prob": round(float((r > 0).mean() * 100), 1),
@@ -98,7 +115,7 @@ def run_backtest(ticker: str) -> dict:
         })
 
     top5 = [
-        {"date": valid_idx[i].strftime("%Y-%m-%d"), "d5": round(float(fut_rets[5][i]*100), 1), "d20": round(float(fut_rets[20][i]*100), 1)}
+        {"date": valid_idx[i].strftime("%Y-%m-%d"), "d5": round(float(np.nan_to_num(fut_rets[5][i])*100), 1), "d20": round(float(np.nan_to_num(fut_rets[20][i])*100), 1)}
         for i in picked[:5]
     ]
 
@@ -118,15 +135,20 @@ def run_backtest(ticker: str) -> dict:
 
 @app.post("/analyze")
 def analyze(req: AnalyzeReq):
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(status_code=500, detail="서버에 GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
-    info = extract_chart_info(req.image, req.mime, api_key)
-    ticker = req.manual_ticker.strip().upper() or info.get("ticker", "").strip().upper()
-    if not ticker:
-        raise HTTPException(status_code=400, detail="차트에서 종목을 인식하지 못했습니다. 티커를 직접 입력해 주세요.")
-    bt = run_backtest(ticker)
-    return {"ai": info, "backtest": bt}
+    try:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            raise HTTPException(status_code=500, detail="서버에 GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
+        info = extract_chart_info(req.image, req.mime, api_key)
+        ticker = req.manual_ticker.strip().upper() or str(info.get("ticker", "")).strip().upper()
+        if not ticker:
+            raise HTTPException(status_code=400, detail="차트에서 종목을 인식하지 못했습니다. 티커를 직접 입력해 주세요.")
+        bt = run_backtest(ticker)
+        return {"ai": info, "backtest": bt}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"서버 오류({type(e).__name__}): {e}")
 
 HTML = r"""<!DOCTYPE html>
 <html lang="ko">
@@ -201,8 +223,11 @@ HTML = r"""<!DOCTYPE html>
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({ image: imgB64, mime: "image/jpeg", manual_ticker: tickerInput.value })
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data;
+      try { data = JSON.parse(rawText); } catch { throw new Error(rawText.slice(0, 200)); }
       if (!res.ok) throw new Error(data.detail || "분석 실패");
+
       const { ai, backtest: bt } = data;
       const cards = bt.stats.map(s => {
         const cls = s.prob >= 55 ? "up" : (s.prob <= 45 ? "dn" : "");
