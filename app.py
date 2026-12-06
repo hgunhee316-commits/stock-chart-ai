@@ -10,7 +10,7 @@ from pydantic import BaseModel
 app = FastAPI()
 
 class AnalyzeReq(BaseModel):
-    image: str
+    image: str = ""
     mime: str = "image/jpeg"
     manual_ticker: str = ""
 
@@ -21,7 +21,7 @@ def extract_chart_info(image_b64: str, mime: str, api_key: str) -> dict:
 - 한국 코스피 종목은 6자리코드.KS (예: 삼성전자 -> 005930.KS)
 - 한국 코스닥 종목은 6자리코드.KQ (예: 에코프로비엠 -> 247540.KQ)
 - 미국 주식/ETF는 영문 티커 그대로 (예: TQQQ, NVDA)"""
-    url = f"[https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=](https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=){api_key}"
+    url = "https:/" + f"/generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime, "data": image_b64}}]}],
         "generationConfig": {"responseMimeType": "application/json"}
@@ -136,13 +136,25 @@ def run_backtest(ticker: str) -> dict:
 @app.post("/analyze")
 def analyze(req: AnalyzeReq):
     try:
+        manual = req.manual_ticker.strip().upper()
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            raise HTTPException(status_code=500, detail="서버에 GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
-        info = extract_chart_info(req.image, req.mime, api_key)
-        ticker = req.manual_ticker.strip().upper() or str(info.get("ticker", "")).strip().upper()
+        info = {"ticker": manual, "name": manual, "summary": "직접 입력한 티커로 백테스팅을 실행했습니다."}
+
+        if req.image:
+            if not api_key and not manual:
+                raise HTTPException(status_code=500, detail="서버에 GEMINI_API_KEY 환경변수가 설정되지 않았습니다.")
+            if api_key:
+                try:
+                    info = extract_chart_info(req.image, req.mime, api_key)
+                except HTTPException:
+                    if not manual:
+                        raise
+
+        ticker = manual or str(info.get("ticker", "")).strip().upper()
         if not ticker:
             raise HTTPException(status_code=400, detail="차트에서 종목을 인식하지 못했습니다. 티커를 직접 입력해 주세요.")
+        if manual:
+            info["ticker"] = manual
         bt = run_backtest(ticker)
         return {"ai": info, "backtest": bt}
     except HTTPException:
@@ -213,7 +225,7 @@ HTML = r"""<!DOCTYPE html>
   };
 
   async function run() {
-    if (!imgB64) return alert("먼저 차트 캡처 이미지를 선택하세요.");
+    if (!imgB64 && !tickerInput.value.trim()) return alert("차트 캡처 이미지를 선택하거나 티커를 직접 입력하세요.");
     runBtn.disabled = true;
     runBtn.textContent = "종목 인식 및 10년 데이터 분석 중...";
     output.innerHTML = "";
