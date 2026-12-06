@@ -21,7 +21,7 @@ def extract_chart_info(image_b64: str, mime: str, api_key: str) -> dict:
 - 한국 코스피 종목은 6자리코드.KS (예: 삼성전자 -> 005930.KS)
 - 한국 코스닥 종목은 6자리코드.KQ (예: 에코프로비엠 -> 247540.KQ)
 - 미국 주식/ETF는 영문 티커 그대로 (예: TQQQ, NVDA)"""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key={api_key}"
     payload = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": mime, "data": image_b64}}]}],
         "generationConfig": {"responseMimeType": "application/json"}
